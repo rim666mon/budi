@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ============================================================
-#  budilist — список напоминаний budi
+#  budilist — список напоминаний budi (терминал)
 # ============================================================
 
 LOG="$HOME/.budi.log"
@@ -14,17 +14,17 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 NOW=$(date '+%s')
+TODAY=$(date '+%Y-%m-%d')
+TOMORROW=$(date -d "+1 day" '+%Y-%m-%d')
 
-# --- Заголовок с датой ---
 TODAY_STR=$(date '+%d %B, %H:%M (%A)')
 echo -e "${BOLD}${CYAN}📅 Сегодня: ${TODAY_STR}${NC}"
 echo
 
 echo -e "${BOLD}${CYAN}── Активные напоминания ──${NC}"
 
-FOUND=0
-COUNT=0
-NEAREST_TS=""
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
 
 while read -r JOB REST; do
     TIME=$(echo "$REST" | awk '{$(NF-1)=""; $NF=""; print}' | sed 's/  */ /g' | sed 's/ $//')
@@ -32,43 +32,72 @@ while read -r JOB REST; do
     MSG=$(at -c "$JOB" 2>/dev/null \
           | grep -oP 'notify-send\s+.*?\x27Будильник[^\x27]*\x27\s+\x27\K[^\x27]*' \
           | head -n1)
-
     if [ -z "$MSG" ]; then
         MSG=$(at -c "$JOB" 2>/dev/null \
-              | grep -oP "text='🔔 \K[^']*" \
-              | head -n1)
+              | grep -oP "text='🔔 \K[^']*" | head -n1)
     fi
-
     [ -z "$MSG" ] && MSG="(без описания)"
 
     JOB_TS=$(date -d "$TIME" '+%s' 2>/dev/null)
+    JOB_DATE=$(date -d "$TIME" '+%Y-%m-%d' 2>/dev/null)
+    JOB_HHMM=$(date -d "$TIME" '+%H:%M' 2>/dev/null)
 
     if [ -n "$JOB_TS" ] && [ "$JOB_TS" -le "$NOW" ]; then
-        printf "${RED}%-4s %-28s %s${NC}\n" "$JOB" "$TIME" "$MSG"
+        ICON="${RED}🔴${NC}"
     elif [ -n "$JOB_TS" ] && [ $((JOB_TS - NOW)) -le 300 ]; then
-        printf "${YELLOW}%-4s %-28s %s${NC}\n" "$JOB" "$TIME" "$MSG"
+        ICON="${YELLOW}🟡${NC}"
     else
-        printf "${GREEN}%-4s %-28s %s${NC}\n" "$JOB" "$TIME" "$MSG"
+        ICON="${GREEN}🟢${NC}"
     fi
+
+    echo "$JOB_DATE|$JOB_HHMM|$ICON|$MSG|$JOB_TS" >> "$TMP"
+done < <(atq)
+
+SORTED=$(mktemp)
+sort -t'|' -k1,1 -k2,2 "$TMP" > "$SORTED"
+trap 'rm -f "$TMP" "$SORTED"' EXIT
+
+FOUND=0
+COUNT=0
+NEAREST_TS=""
+LAST_DATE_STR=""
+
+while IFS='|' read -r JOB_DATE JOB_HHMM ICON MSG JOB_TS; do
+    [ -z "$JOB_DATE" ] && continue
+
+    if [ "$JOB_DATE" = "$TODAY" ]; then
+        DATE_LABEL="${BOLD}📅 Сегодня${NC}"
+    elif [ "$JOB_DATE" = "$TOMORROW" ]; then
+        DATE_LABEL="${BOLD}📅 Завтра${NC}"
+    else
+        DATE_HUMAN=$(date -d "$JOB_DATE" '+%-d %B (%A)' 2>/dev/null)
+        DATE_LABEL="${BOLD}📅 $DATE_HUMAN${NC}"
+    fi
+
+    if [ "$DATE_LABEL" != "$LAST_DATE_STR" ]; then
+        [ "$FOUND" -eq 1 ] && echo
+        echo -e "$DATE_LABEL"
+        LAST_DATE_STR="$DATE_LABEL"
+    fi
+
+    printf "  %b ⏰ %s  •  %s\n" "$ICON" "$JOB_HHMM" "$MSG"
+
     FOUND=1
     COUNT=$((COUNT + 1))
 
-    # Обновляем ближайшее будущее
     if [ -n "$JOB_TS" ] && [ "$JOB_TS" -gt "$NOW" ]; then
         if [ -z "$NEAREST_TS" ] || [ "$JOB_TS" -lt "$NEAREST_TS" ]; then
             NEAREST_TS="$JOB_TS"
         fi
     fi
-done < <(atq)
+done < "$SORTED"
 
 [ "$FOUND" -eq 0 ] && echo "  (пусто)"
 
-# --- Сводка ---
 if [ "$COUNT" -gt 0 ] && [ -n "$NEAREST_TS" ]; then
     DIFF=$((NEAREST_TS - NOW))
     HOURS=$((DIFF / 3600))
     MINS=$(( (DIFF % 3600) / 60 ))
-
     if [ "$HOURS" -gt 0 ]; then
         NEAREST_STR="${HOURS}ч ${MINS}м"
     else
@@ -80,10 +109,28 @@ if [ "$COUNT" -gt 0 ] && [ -n "$NEAREST_TS" ]; then
     echo -e "  Всего активных: ${BOLD}${COUNT}${NC}. Ближайшее: ${GREEN}через ${NEAREST_STR}${NC}."
 fi
 
+# --- История ---
 if [ -f "$LOG" ]; then
     echo
     echo -e "${BOLD}${CYAN}── История (последние 10) ──${NC}"
+
     grep -E "Создано:|Удалено:" "$LOG" | tail -n10 | tac | while IFS= read -r line; do
-        echo "  $line"
+        TS=$(echo "$line" | awk -F' \\| ' '{print $1}')
+        BODY=$(echo "$line" | awk -F' \\| ' '{print $2}')
+
+        SHORT_TS=$(date -d "$TS" '+%d %b %H:%M' 2>/dev/null)
+
+        if echo "$BODY" | grep -q "^Создано:"; then
+            MSG=$(echo "$BODY" | grep -oP "msg='\K[^']*")
+            TARGET=$(echo "$BODY" | grep -oP "time=[0-9-]+ \K[0-9:]+" | head -n1)
+            [ ${#MSG} -gt 25 ] && MSG="${MSG:0:22}..."
+
+            printf "${GREEN}%s${NC}  ${BOLD}🟢 создано${NC}  %-27s ${CYAN}→ %s${NC}\n" \
+                   "$SHORT_TS" "$MSG" "$TARGET"
+        elif echo "$BODY" | grep -q "^Удалено:"; then
+            JOB_NUM=$(echo "$BODY" | grep -oP 'job=\K[0-9]+')
+            printf "${RED}%s${NC}  ${BOLD}🔴 удалено${NC}  job=%s\n" \
+                   "$SHORT_TS" "$JOB_NUM"
+        fi
     done
 fi

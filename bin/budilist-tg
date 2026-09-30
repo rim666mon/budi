@@ -1,0 +1,133 @@
+#!/bin/bash
+
+# ============================================================
+#  budilist-tg — красивый список для Telegram
+#  Активные сгруппированы по дням (Сегодня / Завтра / дата).
+# ============================================================
+
+LOG="$HOME/.budi.log"
+NOW=$(date '+%s')
+TODAY=$(date '+%Y-%m-%d')
+TOMORROW=$(date -d "+1 day" '+%Y-%m-%d')
+
+TODAY_STR=$(date '+%d %B, %H:%M (%A)')
+echo "📅 Сегодня: $TODAY_STR"
+echo
+
+echo "── Активные напоминания ──"
+
+# Собираем все задачи во временный файл: date|HH:MM|icon|msg
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+
+while read -r JOB REST; do
+    TIME=$(echo "$REST" | awk '{$(NF-1)=""; $NF=""; print}' | sed 's/  */ /g' | sed 's/ $//')
+
+    MSG=$(at -c "$JOB" 2>/dev/null \
+          | grep -oP 'notify-send\s+.*?\x27Будильник[^\x27]*\x27\s+\x27\K[^\x27]*' \
+          | head -n1)
+    if [ -z "$MSG" ]; then
+        MSG=$(at -c "$JOB" 2>/dev/null \
+              | grep -oP "text='🔔 \K[^']*" | head -n1)
+    fi
+    [ -z "$MSG" ] && MSG="(без описания)"
+
+    JOB_TS=$(date -d "$TIME" '+%s' 2>/dev/null)
+    JOB_DATE=$(date -d "$TIME" '+%Y-%m-%d' 2>/dev/null)
+    JOB_HHMM=$(date -d "$TIME" '+%H:%M' 2>/dev/null)
+
+    if [ -n "$JOB_TS" ] && [ "$JOB_TS" -le "$NOW" ]; then
+        ICON="🔴"
+    elif [ -n "$JOB_TS" ] && [ $((JOB_TS - NOW)) -le 300 ]; then
+        ICON="🟡"
+    else
+        ICON="🟢"
+    fi
+
+    echo "$JOB_DATE|$JOB_HHMM|$ICON|$MSG|$JOB_TS" >> "$TMP"
+done < <(atq)
+
+# Сортируем по дате+времени
+SORTED=$(mktemp)
+sort -t'|' -k1,1 -k2,2 "$TMP" > "$SORTED"
+trap 'rm -f "$TMP" "$SORTED"' EXIT
+
+FOUND=0
+COUNT=0
+NEAREST_TS=""
+LAST_DATE_STR=""
+
+while IFS='|' read -r JOB_DATE JOB_HHMM ICON MSG JOB_TS; do
+    [ -z "$JOB_DATE" ] && continue
+
+    # Человеческая метка даты
+    if [ "$JOB_DATE" = "$TODAY" ]; then
+        DATE_LABEL="📅 Сегодня"
+    elif [ "$JOB_DATE" = "$TOMORROW" ]; then
+        DATE_LABEL="📅 Завтра"
+    else
+        DATE_HUMAN=$(date -d "$JOB_DATE" '+%-d %B (%A)' 2>/dev/null)
+        DATE_LABEL="📅 $DATE_HUMAN"
+    fi
+
+    # Разделитель при смене даты
+    if [ "$DATE_LABEL" != "$LAST_DATE_STR" ]; then
+        [ "$FOUND" -eq 1 ] && echo
+        echo "$DATE_LABEL"
+        LAST_DATE_STR="$DATE_LABEL"
+    fi
+
+    echo "  $ICON ⏰ $JOB_HHMM  •  $MSG"
+
+    FOUND=1
+    COUNT=$((COUNT + 1))
+
+    if [ -n "$JOB_TS" ] && [ "$JOB_TS" -gt "$NOW" ]; then
+        if [ -z "$NEAREST_TS" ] || [ "$JOB_TS" -lt "$NEAREST_TS" ]; then
+            NEAREST_TS="$JOB_TS"
+        fi
+    fi
+done < "$SORTED"
+
+[ "$FOUND" -eq 0 ] && echo "  (пусто)"
+
+if [ "$COUNT" -gt 0 ] && [ -n "$NEAREST_TS" ]; then
+    DIFF=$((NEAREST_TS - NOW))
+    HOURS=$((DIFF / 3600))
+    MINS=$(( (DIFF % 3600) / 60 ))
+    if [ "$HOURS" -gt 0 ]; then
+        NEAREST_STR="${HOURS}ч ${MINS}м"
+    else
+        NEAREST_STR="${MINS}м"
+    fi
+
+    echo
+    echo "── Итого ──"
+    echo "Всего активных: $COUNT. Ближайшее: через $NEAREST_STR."
+fi
+
+# --- История (как Вариант D) ---
+if [ -f "$LOG" ]; then
+    echo
+    echo "── История (последние 10) ──"
+
+    grep -E "Создано:|Удалено:" "$LOG" | tail -n10 | tac | while IFS= read -r line; do
+        TS=$(echo "$line" | awk -F' \\| ' '{print $1}')
+        BODY=$(echo "$line" | awk -F' \\| ' '{print $2}')
+
+        SHORT_TS=$(date -d "$TS" '+%d %b %H:%M' 2>/dev/null)
+
+        if echo "$BODY" | grep -q "^Создано:"; then
+            MSG=$(echo "$BODY" | grep -oP "msg='\K[^']*")
+            TARGET=$(echo "$BODY" | grep -oP "time=[0-9-]+ \K[0-9:]+" | head -n1)
+            [ ${#MSG} -gt 25 ] && MSG="${MSG:0:22}..."
+
+            printf "%s  🟢 создано  %-27s → %s\n" \
+                   "$SHORT_TS" "$MSG" "$TARGET"
+        elif echo "$BODY" | grep -q "^Удалено:"; then
+            JOB_NUM=$(echo "$BODY" | grep -oP 'job=\K[0-9]+')
+            printf "%s  🔴 удалено  job=%s\n" \
+                   "$SHORT_TS" "$JOB_NUM"
+        fi
+    done
+fi
