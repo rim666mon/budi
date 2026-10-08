@@ -1,0 +1,14 @@
+[Unit]
+Description=budiwatch — Telegram → budi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/projects/budi_project/bin/budiwatch
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
