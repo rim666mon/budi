@@ -24,6 +24,7 @@
 #  Без KDE трей, меню и окна работают, глобальных клавиш нет.
 # ============================================================
 
+import os
 import signal
 import sys
 from pathlib import Path
@@ -42,6 +43,24 @@ def show_when_ready(icon, attempt=0):
         QtCore.QTimer.singleShot(2000, lambda: show_when_ready(icon, attempt + 1))
     else:
         icon.show()    # пусть пытается сам
+
+
+def exit_on_signals(handler):
+    """SIGTERM/SIGINT -> handler() сразу, а не при следующем тике таймера.
+
+    Обработчик сигнала Python выполняется, только когда интерпретатор снова
+    исполняет Python-код, а цикл событий Qt стоит в C++. Поэтому сигнал
+    пишется в канал (set_wakeup_fd), и его ловит QSocketNotifier.
+    """
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+    os.set_blocking(write_end, False)
+    signal.set_wakeup_fd(write_end)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: None)
+    notifier = QtCore.QSocketNotifier(read_end, QtCore.QSocketNotifier.Type.Read)
+    notifier.activated.connect(lambda: (os.read(read_end, 1), handler()))
+    return notifier
 
 
 def main():
@@ -64,10 +83,12 @@ def main():
 
     tray = budigui.Tray()
     show_when_ready(tray.icon)
-    signal.signal(signal.SIGTERM, lambda *_: tray.quit())
+    signal_notifier = exit_on_signals(tray.quit)      # noqa: F841 - держит ссылку
     if command in budigui.WINDOWS:
         QtCore.QTimer.singleShot(0, lambda: tray.show_window(command))
-    return app.exec()
+    code = app.exec()
+    budigui.debug("выход: цикл событий завершён")
+    return code
 
 
 if __name__ == "__main__":

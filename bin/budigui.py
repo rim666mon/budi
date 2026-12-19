@@ -852,9 +852,14 @@ class Tray(QtCore.QObject):
                 self.quit()
 
     def quit(self):
-        if self.accel.ok:
-            for name in TITLES:
-                self.accel.set_inactive(name)
-        self.server.close()
-        self.icon.hide()
-        QtWidgets.QApplication.quit()
+        try:
+            if self.accel.ok:       # комбинации остаются в настройках, но не срабатывают
+                for name in TITLES:
+                    self.accel.set_inactive(name)
+            self.server.close()
+            self.icon.hide()
+        except Exception as e:      # noqa: BLE001 - выйти надо при любой ошибке
+            debug(f"выход: {e!r}")
+        finally:
+            QtWidgets.QApplication.quit()
+
