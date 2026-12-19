@@ -1,39 +1,8 @@
 #!/bin/bash
 
 # ============================================================
-#  budi-gui-list — список напоминаний (zenity): отметить и удалить
+#  budi-gui-list — список напоминаний с удалением
+#  Окно показывает запущенный budi-tray (и запускает его, если нужно).
 # ============================================================
-#  budi-gui-list
-# ============================================================
 
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-lib.sh"
-
-command -v zenity > /dev/null 2>&1 || { echo "Не найден zenity. Установите: sudo dnf install zenity" >&2; exit 1; }
-
-SEP=$'\x1f'
-
-while true; do
-    TSV=$(budi_jobs_tsv)
-    if [ -z "$TSV" ]; then
-        [ -n "${DELETED:-}" ] && notify-send -t 5000 -i task-reminder -a budi "budi" "Удалено напоминаний: $DELETED" 2> /dev/null
-        zenity --info --title="budi" --text="Активных напоминаний нет."
-        exit 0
-    fi
-
-    ROWS=()
-    while IFS=$'\t' read -r J TS WHEN MSG; do
-        ROWS+=("FALSE" "$J" "$WHEN" "$MSG")
-    done <<<"$TSV"
-
-    SEL=$(zenity --list --title="budi — напоминания" \
-              --text="Отметьте напоминания и нажмите «Удалить»" \
-              --checklist --multiple --separator="$SEP" \
-              --column="" --column="№" --column="Когда" --column="Что" \
-              --ok-label="Удалить отмеченные" --cancel-label="Закрыть" \
-              --width=620 --height=380 "${ROWS[@]}") || exit 0
-    [ -z "$SEL" ] && continue   # нажали «Удалить», ничего не отметив — показываем снова
-
-    IFS="$SEP" read -r -a IDS <<<"$SEL"
-    "$BUDI_BIN_DIR/budidel" "${IDS[@]}" > /dev/null
-    DELETED=$((${DELETED:-0} + ${#IDS[@]}))
-done
+exec "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-tray" --list "$@"

@@ -7,27 +7,9 @@
 BUDI_BIN_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 LOG="$HOME/.budi.log"
 TG_CONF="$HOME/.budi-telegram.conf"
-CONF="$HOME/.config/budi/gui.conf"   # общие настройки budi-gui и budi-tray (ключ=значение)
 
 budi_log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') | $*" >> "$LOG"
-}
-
-# budi_conf_get КЛЮЧ [ПО_УМОЛЧАНИЮ]
-budi_conf_get() {
-    local v
-    v=$(grep -s "^$1=" "$CONF" | tail -n1 | cut -d= -f2-)
-    echo "${v:-$2}"
-}
-
-# budi_conf_set КЛЮЧ ЗНАЧЕНИЕ
-budi_conf_set() {
-    local tmp
-    mkdir -p "$(dirname "$CONF")" || return 1
-    tmp=$(mktemp "$(dirname "$CONF")/.gui.conf.XXXXXX") || return 1
-    grep -v "^$1=" "$CONF" 2>/dev/null > "$tmp"
-    echo "$1=$2" >> "$tmp"
-    mv "$tmp" "$CONF"
 }
 
 # budi_job_msg N — текст задачи N из очереди at.

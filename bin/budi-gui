@@ -1,60 +1,8 @@
 #!/bin/bash
 
 # ============================================================
-#  budi-gui — окно «Новое напоминание» (zenity)
-# ============================================================
-#  budi-gui
-#
-#  Поле «Когда» можно оставить пустым — возьмётся when_default
-#  из ~/.config/budi/gui.conf (по умолчанию +1 минута).
-#  Предназначено для запуска по глобальной клавише и из трея.
+#  budi-gui — окно «Новое напоминание»
+#  Окно показывает запущенный budi-tray (и запускает его, если нужно).
 # ============================================================
 
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-lib.sh"
-
-command -v zenity > /dev/null 2>&1 || { echo "Не найден zenity. Установите: sudo dnf install zenity" >&2; exit 1; }
-
-DEFAULT_WHEN=$(budi_conf_get when_default "+1")
-
-# Поля возвращаются через разделитель \x1f: когда, текст, срочное, только ПК («нет»/«да»).
-SEP=$'\x1f'
-FORM=$(zenity --forms --title="budi" --text="Новое напоминание" --separator="$SEP" \
-          --add-entry="Когда   (ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ; пусто — $DEFAULT_WHEN мин)" \
-          --add-entry="Что напомнить" \
-          --add-combo="Срочное — окно не исчезает само" --combo-values="нет|да" \
-          --add-combo="Только рабочий стол, без Telegram" --combo-values="нет|да") || exit 0
-
-IFS="$SEP" read -r WHEN TEXT URG PC <<<"$FORM"
-
-if [ -z "${TEXT// /}" ]; then
-    zenity --error --title="budi" --text="Не указан текст напоминания."
-    exit 1
-fi
-WHEN=${WHEN:-$DEFAULT_WHEN}
-
-read -r -a WHEN_WORDS <<<"$WHEN"   # «19:35 2026-09-23» — это два аргумента
-read -r -a WORDS <<<"$TEXT"
-set -f
-ARGS=()
-[ "$URG" = "да" ] && ARGS+=(-u)
-[ "$PC" = "да" ] && ARGS+=(-pc)
-OUT=$("$BUDI_BIN_DIR/budi" "${ARGS[@]}" -- "${WHEN_WORDS[@]}" "${WORDS[@]}" 2>&1)
-RC=$?
-set +f
-
-if [ "$RC" -ne 0 ]; then
-    zenity --error --title="budi" --width=420 --text="$OUT"
-    exit 1
-fi
-
-# Подтверждение — обычным уведомлением, а не вторым окном
-LAST=$(tail -n1 <<<"$OUT")
-TS=$(date -d "${LAST#* at }" '+%s' 2>/dev/null)
-WHEN_H="создано"
-[ -n "$TS" ] && WHEN_H=$(budi_when_human "$TS")
-NOTE=$(grep -E '^(⚠|ℹ)' <<<"$OUT" | tr '\n' ' ')
-BODY="${WORDS[*]}"
-[ -n "$NOTE" ] && BODY="$BODY"$'\n'"$NOTE"
-if ! notify-send -t 6000 -i task-reminder -a budi "budi: $WHEN_H" "$BODY" 2> /dev/null; then
-    zenity --info --title="budi" --text="Напоминание создано: $WHEN_H"$'\n'"$BODY"
-fi
+exec "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-tray" --new "$@"

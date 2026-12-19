@@ -6,7 +6,7 @@
 #  ./install.sh             симлинки в /usr/local/bin + atd
 #  ./install.sh --service   ещё и systemd-юнит budiwatch (установка/обновление, перезапуск)
 #
-#  Графическая часть (budi-gui, budi-tray) требует zenity и python3-pyside6;
+#  Графическая часть (budi-gui, budi-tray) требует python3-pyside6;
 #  глобальные клавиши и значок в трее — KDE Plasma.
 # ============================================================
 
@@ -30,7 +30,7 @@ esac
 echo "Проект: $PROJECT_DIR"
 
 # Проверка зависимостей
-for DEP in at notify-send curl python3 zenity; do
+for DEP in at notify-send curl python3; do
     command -v "$DEP" > /dev/null 2>&1 || { echo "Установите $DEP: sudo dnf install $DEP"; exit 1; }
 done
 
@@ -39,7 +39,8 @@ if ! systemctl is-active --quiet atd; then
     sudo systemctl enable --now atd
 fi
 
-python3 -c 'import PySide6' 2> /dev/null || echo "Нет PySide6 (нужен для budi-tray): sudo dnf install python3-pyside6"
+command -v python3 > /dev/null && python3 -c 'import PySide6' 2> /dev/null \
+    || echo "⚠ Нет PySide6 (окна и значок в трее не заработают): sudo dnf install python3-pyside6"
 
 # Права на скрипты — файлы пользователя, sudo не нужен
 for f in "${SCRIPTS[@]}" budi-lib.sh; do
