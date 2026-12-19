@@ -9,3 +9,6 @@
 *.swp
 *~
 NOTES.md
+
+# Python
+__pycache__/

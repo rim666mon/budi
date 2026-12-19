@@ -5,6 +5,9 @@
 # ============================================================
 #  ./install.sh             симлинки в /usr/local/bin + atd
 #  ./install.sh --service   ещё и systemd-юнит budiwatch (установка/обновление, перезапуск)
+#
+#  Графическая часть (budi-gui, budi-tray) требует zenity и python3-pyside6;
+#  глобальные клавиши и значок в трее — KDE Plasma.
 # ============================================================
 
 set -e
@@ -13,7 +16,8 @@ PROJECT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 BIN_DIR="/usr/local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$UNIT_DIR/budiwatch.service"
-SCRIPTS=(budi budi-fire budilist budilist-tg budidel budiinfo budiwatch)
+SCRIPTS=(budi budi-fire budilist budilist-tg budidel budiinfo budiwatch
+          budi-gui budi-gui-list budi-tray)
 WITH_SERVICE=0
 
 case "${1:-}" in
@@ -26,7 +30,7 @@ esac
 echo "Проект: $PROJECT_DIR"
 
 # Проверка зависимостей
-for DEP in at notify-send curl python3; do
+for DEP in at notify-send curl python3 zenity; do
     command -v "$DEP" > /dev/null 2>&1 || { echo "Установите $DEP: sudo dnf install $DEP"; exit 1; }
 done
 
@@ -34,6 +38,8 @@ done
 if ! systemctl is-active --quiet atd; then
     sudo systemctl enable --now atd
 fi
+
+python3 -c 'import PySide6' 2> /dev/null || echo "Нет PySide6 (нужен для budi-tray): sudo dnf install python3-pyside6"
 
 # Права на скрипты — файлы пользователя, sudo не нужен
 for f in "${SCRIPTS[@]}" budi-lib.sh; do
@@ -58,3 +64,4 @@ fi
 
 echo
 echo "Готово. Проверьте: budiinfo"
+echo "Значок в трее и горячие клавиши: budi-tray   (настройки: budi-tray --settings)"

@@ -1,0 +1,524 @@
+#!/usr/bin/python3
+
+# ============================================================
+#  budi-tray — значок budi в системном трее
+# ============================================================
+#  Левый клик     — «Новое напоминание»
+#  Средний клик   — список напоминаний
+#  Правый клик    — меню
+#
+#  budi-tray                запустить (повторный запуск передаёт команду первому)
+#  budi-tray --settings     настройки: горячие клавиши, автозапуск
+#  budi-tray --new          окно «Новое напоминание»
+#  budi-tray --list         список напоминаний
+#  budi-tray --quit         закрыть запущенный budi-tray
+#
+#  Глобальные клавиши регистрируются через демон KDE (org.kde.kglobalaccel)
+#  тем же протоколом, что и приложения KDE: комбинации видны в
+#  «Параметры системы → Клавиатура → Комбинации клавиш» и проверяются на конфликты.
+#  Без KDE трей и меню работают, глобальных клавиш нет.
+# ============================================================
+
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork
+except ImportError:
+    sys.exit("Не найден PySide6. Установите: sudo dnf install python3-pyside6")
+
+try:
+    import gi
+    gi.require_version("GLib", "2.0")
+    gi.require_version("Gio", "2.0")
+    from gi.repository import GLib, Gio
+except (ImportError, ValueError):
+    GLib = Gio = None
+
+BIN_DIR = Path(__file__).resolve().parent
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+AUTOSTART_FILE = XDG_CONFIG_HOME / "autostart" / "budi-tray.desktop"
+DESKTOP_FILE = XDG_DATA_HOME / "applications" / "budi-tray.desktop"
+SERVER_NAME = f"budi-tray-{os.getuid()}"
+REFRESH_SEC = 30
+
+COMPONENT = "budi"
+# имя действия, заголовок, окно
+ACTIONS = (
+    ("new", "Новое напоминание", "budi-gui"),
+    ("list", "Список напоминаний", "budi-gui-list"),
+)
+TITLES = {name: title for name, title, _ in ACTIONS}
+WINDOWS = {name: script for name, _, script in ACTIONS}
+COMMANDS = {"--settings": "settings", "--new": "new", "--list": "list", "--quit": "quit"}
+
+DESKTOP_ENTRY = f"""\
+[Desktop Entry]
+Type=Application
+Name=budi
+Comment=Напоминания budi: значок в трее и глобальные клавиши
+Exec={BIN_DIR / 'budi-tray'}
+Icon=task-reminder
+Terminal=false
+StartupWMClass=budi-tray
+"""
+
+
+def usage():
+    print("""Использование: budi-tray [--settings|--new|--list|--quit]
+Без аргументов — запустить значок в трее.
+  --settings   настройки: горячие клавиши, автозапуск
+  --new        окно «Новое напоминание»
+  --list       список напоминаний
+  --quit       закрыть запущенный budi-tray""")
+
+
+def read_argv():
+    """Команда из аргументов (ключ COMMANDS) или None — просто запустить трей."""
+    argv = sys.argv[1:]
+    if not argv:
+        return None
+    if len(argv) == 1 and argv[0] in COMMANDS:
+        return COMMANDS[argv[0]]
+    if argv == ["-h"] or argv == ["--help"]:
+        usage()
+        sys.exit(0)
+    sys.exit(f"Неизвестный аргумент: {' '.join(argv)}\nИспользование: budi-tray [--settings|--new|--list|--quit]")
+
+
+def send_to_running(command):
+    """True, если экземпляр уже работает — тогда команда передана ему."""
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(SERVER_NAME)
+    if not sock.waitForConnected(400):
+        return False
+    sock.write(command.encode())
+    sock.waitForBytesWritten(400)
+    sock.disconnectFromServer()
+    return True
+
+
+def ensure_desktop_file():
+    """Чтобы Plasma знала имя и значок приложения."""
+    try:
+        DESKTOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if not DESKTOP_FILE.exists() or DESKTOP_FILE.read_text(encoding="utf-8") != DESKTOP_ENTRY:
+            DESKTOP_FILE.write_text(DESKTOP_ENTRY, encoding="utf-8")
+    except OSError as e:
+        print(f"Не удалось записать {DESKTOP_FILE}: {e}", file=sys.stderr)
+
+
+def autostart_enabled():
+    return AUTOSTART_FILE.exists()
+
+
+def set_autostart(enabled):
+    if not enabled:
+        AUTOSTART_FILE.unlink(missing_ok=True)
+        return
+    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART_FILE.write_text(DESKTOP_ENTRY + "X-GNOME-Autostart-enabled=true\n", encoding="utf-8")
+
+
+def load_jobs():
+    """[(номер, unix-время, «когда», текст)] — из `budi-lib.sh list`."""
+    try:
+        out = subprocess.run([str(BIN_DIR / "budi-lib.sh"), "list"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [tuple(parts) for parts in (line.split("\t") for line in out.splitlines()) if len(parts) == 4]
+
+
+def key_sequence(key):
+    return QtGui.QKeySequence(QtCore.QKeyCombination.fromCombined(int(key)))
+
+
+def key_text(key):
+    return key_sequence(key).toString(QtGui.QKeySequence.SequenceFormat.NativeText)
+
+
+def key_problem(key):
+    """None, если комбинацию можно использовать, иначе текст запрета."""
+    comb = key_sequence(key)[0]
+    mods = comb.keyboardModifiers()
+    has_mod = any(mods & m for m in (QtCore.Qt.KeyboardModifier.ControlModifier,
+                                     QtCore.Qt.KeyboardModifier.AltModifier,
+                                     QtCore.Qt.KeyboardModifier.MetaModifier))
+    code = int(comb.key().value)
+    if has_mod or QtCore.Qt.Key.Key_F1.value <= code <= QtCore.Qt.Key.Key_F35.value or code >= 0x01000000:
+        return None
+    return ("Комбинация должна содержать Ctrl, Alt или Meta — "
+            "иначе она будет срабатывать во время набора текста.")
+
+
+class Accel:
+    """Глобальные клавиши через демон KDE. Протокол — как у библиотеки KGlobalAccel."""
+
+    SERVICE = "org.kde.kglobalaccel"
+    IFACE = "org.kde.KGlobalAccel"
+    COMP_IFACE = "org.kde.kglobalaccel.Component"
+    SET_PRESENT = 2      # действие живое: нажатия надо доставлять
+    NO_AUTOLOAD = 4      # назначить именно эту комбинацию, а не брать сохранённую
+
+    def __init__(self):
+        self.bus = None
+        self.ok = False
+        self.keys = {name: [] for name in TITLES}
+        if Gio is None:
+            return
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            has_owner = self.bus.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "NameHasOwner", GLib.Variant("(s)", (self.SERVICE,)), None,
+                Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+            self.ok = bool(has_owner)
+            for name in TITLES:      # текущие комбинации из демона
+                self.keys[name] = self.keys_now(name)
+        except GLib.Error:
+            self.ok = False
+
+    def _call(self, method, signature, args=(), *, path="/kglobalaccel", iface=IFACE, timeout=3000):
+        return self.bus.call_sync(self.SERVICE, path, iface, method,
+                                  GLib.Variant(signature, args) if signature else None, None,
+                                  Gio.DBusCallFlags.NONE, timeout, None).unpack()
+
+    @staticmethod
+    def _keys_arg(keys):
+        # a(ai): список последовательностей, каждая — до 4 клавиш
+        return [((list(keys[:1]) + [0, 0, 0, 0])[:4],)] if keys else [([],)]
+
+    @staticmethod
+    def _keys_out(reply):
+        return [seq[0][0] for seq in reply[0] if seq and seq[0] and seq[0][0]]   # первая клавиша каждой последовательности
+
+    @staticmethod
+    def action_id(name):
+        return [COMPONENT, name, "budi", TITLES[name]]
+
+    def register(self, name):
+        """Отметить действие как живое и вернуть его текущую комбинацию."""
+        reply = self._call("setShortcutKeys", "(asa(ai)u)",
+                           (self.action_id(name), [([],)], self.SET_PRESENT))
+        self.keys[name] = self._keys_out(reply)
+        return self.keys[name]
+
+    def set_keys(self, name, keys, present=False):
+        """Назначить комбинацию. present=True ставит живой владелец (трей); окно настроек
+        вызов флагом не ставит — иначе владелец исчезнет вместе с процессом настроек."""
+        flags = self.NO_AUTOLOAD | (self.SET_PRESENT if present else 0)
+        reply = self._call("setShortcutKeys", "(asa(ai)u)",
+                           (self.action_id(name), self._keys_arg(keys), flags))
+        self.keys[name] = self._keys_out(reply)
+        if not present:   # как это делает модуль настройки KDE: сообщить владельцу
+            self.clear_foreign(self.action_id(name), self.keys[name])
+        return self.keys[name]
+
+    def keys_now(self, name):
+        return self._keys_out(self._call("shortcutKeys", "(as)", (self.action_id(name),)))
+
+    def is_free(self, key):
+        return self._call("isGlobalShortcutAvailable", "(is)", (key, COMPONENT))[0]
+
+    def owner(self, key):
+        """[компонент, действие, имя компонента, имя действия] или None."""
+        found = self._call("action", "(i)", (key,))[0]
+        return list(found) if found else None
+
+    def keys_of(self, action_id):
+        return self._keys_out(self._call("shortcutKeys", "(as)", (action_id,)))
+
+    def clear_foreign(self, action_id, keys):
+        self._call("setForeignShortcutKeys", "(asa(ai))", (action_id, self._keys_arg(keys)))
+
+    def set_inactive(self, name):
+        """При выходе: комбинация остаётся в настройках, но не срабатывает."""
+        try:
+            self._call("setInactive", "(as)", (self.action_id(name),), timeout=1000)
+        except GLib.Error:
+            pass
+
+    def subscribe(self, callback):
+        self.bus.signal_subscribe(self.SERVICE, self.COMP_IFACE, "globalShortcutPressed",
+                                  f"/component/{COMPONENT}", None, Gio.DBusSignalFlags.NONE, callback)
+
+
+class ShortcutDialog(QtWidgets.QDialog):
+    """«Нажмите комбинацию»: закрывается сам, как только комбинация нажата."""
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("budi — горячая клавиша")
+        self.setMinimumWidth(380)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(QtWidgets.QLabel(f"Нажмите новую комбинацию клавиш для «{title}».\nEsc — отмена."))
+        self.edit = QtWidgets.QKeySequenceEdit()
+        self.edit.setMaximumSequenceLength(1)
+        self.edit.keySequenceChanged.connect(self._changed)
+        layout.addWidget(self.edit)
+        # События клавиш получает внутреннее поле QKeySequenceEdit — фильтр ставим на него
+        self.edit.findChild(QtWidgets.QLineEdit).installEventFilter(self)
+        self.edit.setFocus()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QtCore.QEvent.Type.KeyPress:
+            if event.key() == QtCore.Qt.Key.Key_Escape:
+                self.reject()
+                return True
+            if event.key() in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter) and self.key() is None:
+                self.reject()      # Enter без комбинации — отмена, а не «Return» в роли клавиши
+                return True
+        return super().eventFilter(watched, event)
+
+    def _changed(self, sequence):
+        if sequence.count():
+            self.accept()
+
+    def key(self):
+        seq = self.edit.keySequence()
+        return int(seq[0].toCombined()) if seq.count() else None
+
+
+class SettingsDialog(QtWidgets.QDialog):
+    def __init__(self, accel, parent=None):
+        super().__init__(parent)
+        self.accel = accel
+        self.setWindowTitle("budi — настройки")
+        self.setMinimumWidth(480)
+        root = QtWidgets.QVBoxLayout(self)
+
+        box = QtWidgets.QGroupBox("Горячие клавиши")
+        form = QtWidgets.QFormLayout(box)
+        self.buttons = {}
+        for name, title in TITLES.items():
+            btn = QtWidgets.QPushButton()
+            btn.setMinimumWidth(170)
+            btn.setToolTip("Нажмите, чтобы назначить или изменить комбинацию")
+            btn.clicked.connect(lambda _=False, n=name: self.change(n))
+            clear = QtWidgets.QToolButton()
+            clear.setText("✕")
+            clear.setToolTip("Убрать комбинацию")
+            clear.clicked.connect(lambda _=False, n=name: self.clear(n))
+            row = QtWidgets.QWidget()
+            row_layout = QtWidgets.QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(btn)
+            row_layout.addWidget(clear)
+            self.buttons[name] = btn
+            form.addRow(title, row)
+        root.addWidget(box)
+
+        if accel.ok:
+            hint_text = ("Комбинации хранятся средствами KDE и видны в «Параметры системы → Клавиатура → "
+                         "Комбинации клавиш».\nЕсли комбинация занята, budi предложит её переназначить.")
+        else:
+            hint_text = ("Глобальные клавиши работают только в KDE (демон kglobalaccel не найден).\n"
+                         "В другом окружении назначьте клавишу на команду budi-gui в настройках системы.")
+        hint = QtWidgets.QLabel(hint_text)
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        run_box = QtWidgets.QGroupBox("Запуск")
+        run_layout = QtWidgets.QVBoxLayout(run_box)
+        self.autostart = QtWidgets.QCheckBox("Запускать budi при входе в систему")
+        self.autostart.setChecked(autostart_enabled())
+        self.autostart.toggled.connect(self._set_autostart)
+        run_layout.addWidget(self.autostart)
+        root.addWidget(run_box)
+
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        root.addWidget(close)
+        self.refresh()
+
+    def refresh(self):
+        for name, btn in self.buttons.items():
+            keys = self.accel.keys.get(name) or []
+            btn.setText(key_text(keys[0]) if keys else "не назначена")
+            btn.setEnabled(self.accel.ok)
+
+    def change(self, name):
+        dlg = ShortcutDialog(TITLES[name], self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.key() is not None:
+            if self.assign(name, dlg.key()):
+                self.refresh()
+
+    def clear(self, name):
+        if self.accel.ok:
+            self.accel.set_keys(name, [])
+            self.refresh()
+
+    def assign(self, name, key):
+        """Назначить комбинацию; при конфликте спросить, забирать ли её. False — не назначено."""
+        problem = key_problem(key)
+        if problem:
+            QtWidgets.QMessageBox.warning(self, "budi", problem)
+            return False
+        if not self.accel.is_free(key):
+            owner = self.accel.owner(key)
+            if owner and owner[0] == COMPONENT:
+                if owner[1] != name:
+                    self.accel.set_keys(owner[1], [])   # наше другое действие — просто освобождаем
+            elif owner:
+                ret = QtWidgets.QMessageBox.question(
+                    self, "Комбинация занята",
+                    f"«{key_text(key)}» уже используется:\n{owner[2]} — {owner[3]}\n\nПереназначить её на budi?",
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.No)
+                if ret != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return False
+                self.accel.clear_foreign(owner, [k for k in self.accel.keys_of(owner) if k != key])
+        if key not in self.accel.set_keys(name, [key]):
+            QtWidgets.QMessageBox.warning(self, "budi", f"Не удалось назначить «{key_text(key)}».")
+            return False
+        return True
+
+    def _set_autostart(self, enabled):
+        try:
+            set_autostart(enabled)
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "budi", f"Не удалось изменить автозапуск: {e}")
+            self.autostart.blockSignals(True)
+            self.autostart.setChecked(not enabled)
+            self.autostart.blockSignals(False)
+
+
+class Tray(QtCore.QObject):
+    pressed = QtCore.Signal(str)     # сигнал демона KDE приходит из GLib-цикла
+
+    def __init__(self):
+        super().__init__()
+        self.accel = Accel()
+        self.settings = None
+
+        self.icon = QtWidgets.QSystemTrayIcon(self._icon())
+        self.icon.activated.connect(self._activated)
+        self.menu = QtWidgets.QMenu()
+        self.act_new = self.menu.addAction("Новое напоминание", lambda: self.open_window("new"))
+        self.act_list = self.menu.addAction("Список напоминаний", lambda: self.open_window("list"))
+        self.menu.addSeparator()
+        self.menu.addAction("Настройки…", self.show_settings)
+        self.menu.addSeparator()
+        self.menu.addAction("Выход", self.quit)
+        self.menu.aboutToShow.connect(self._update_menu)
+
+        self.server = QtNetwork.QLocalServer()
+        QtNetwork.QLocalServer.removeServer(SERVER_NAME)
+        self.server.listen(SERVER_NAME)
+        self.server.newConnection.connect(self._command)
+
+        self.pressed.connect(self._shortcut)
+        if self.accel.ok:
+            for name in TITLES:
+                self.accel.register(name)
+            self.accel.subscribe(lambda c, s, p, i, sig, params: self.pressed.emit(params.unpack()[1]))
+
+        self.timer = QtCore.QTimer()
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(REFRESH_SEC * 1000)
+        self.refresh()
+
+    @staticmethod
+    def _icon():
+        for name in ("task-reminder", "notifications"):
+            icon = QtGui.QIcon.fromTheme(name)
+            if not icon.isNull():
+                return icon
+        return QtGui.QIcon.fromTheme(QtGui.QIcon.ThemeIcon.DialogInformation)
+
+    def open_window(self, name):
+        QtCore.QProcess.startDetached(str(BIN_DIR / WINDOWS[name]))
+
+    def show_settings(self):
+        if self.settings is None:
+            self.settings = SettingsDialog(self.accel)
+            self.settings.finished.connect(lambda _: self._update_menu())
+        self.settings.refresh()
+        self.settings.show()
+        self.settings.raise_()
+        self.settings.activateWindow()
+
+    def _activated(self, reason):
+        R = QtWidgets.QSystemTrayIcon.ActivationReason
+        if reason == R.Trigger:
+            self.open_window("new")
+        elif reason in (R.MiddleClick, R.DoubleClick):
+            self.open_window("list")
+        elif reason == R.Context:
+            self.menu.popup(QtGui.QCursor.pos())
+
+    def _shortcut(self, action):
+        if action in WINDOWS:
+            self.open_window(action)
+
+    def _update_menu(self):
+        if self.accel.ok:       # комбинации могли сменить в настройках без нас
+            for name in TITLES:
+                self.accel.keys[name] = self.accel.keys_now(name)
+        for name, act in (("new", self.act_new), ("list", self.act_list)):
+            keys = self.accel.keys.get(name) or []
+            act.setText(TITLES[name] + (f"\t{key_text(keys[0])}" if keys else ""))
+
+    def refresh(self):
+        jobs = load_jobs()
+        if jobs:
+            self.icon.setToolTip(f"budi\nНапоминаний: {len(jobs)}\nБлижайшее: {jobs[0][2]}\n{jobs[0][3]}")
+        else:
+            self.icon.setToolTip("budi\nНапоминаний нет")
+        self.act_list.setText(f"Список напоминаний ({len(jobs)})")
+
+    def _command(self):
+        while self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+            sock.waitForReadyRead(300)
+            cmd = bytes(sock.readAll()).decode(errors="replace").strip()
+            sock.disconnectFromServer()
+            handler = {"settings": self.show_settings, "new": lambda: self.open_window("new"),
+                       "list": lambda: self.open_window("list"), "quit": self.quit}
+            if cmd in handler:
+                handler[cmd]()
+
+    def quit(self):
+        if self.accel.ok:
+            for name in TITLES:
+                self.accel.set_inactive(name)
+        self.server.close()
+        self.icon.hide()
+        QtWidgets.QApplication.quit()
+
+
+def main():
+    command = read_argv()
+    if command is None and send_to_running(""):
+        return 0            # трей уже работает — второй не нужен
+    if command == "quit":
+        send_to_running("quit")
+        return 0
+
+    # Окна открываем в своём процессе: у фонового трей-процесса на Wayland нет прав на фокус
+    if command in WINDOWS:
+        QtCore.QProcess.startDetached(str(BIN_DIR / WINDOWS[command]))
+        return 0
+
+    app = QtWidgets.QApplication([sys.argv[0]])
+    app.setApplicationName("budi")
+    app.setApplicationDisplayName("budi")
+    app.setDesktopFileName("budi-tray")
+    if command == "settings":
+        return SettingsDialog(Accel()).exec()
+
+    app.setQuitOnLastWindowClosed(False)
+    ensure_desktop_file()
+    tray = Tray()
+    tray.icon.show()
+    signal.signal(signal.SIGTERM, lambda *_: tray.quit())
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

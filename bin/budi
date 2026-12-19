@@ -29,6 +29,7 @@ MAX_MSG_LEN=200
 usage() {
     echo "Использование: budi ЧЧ:ММ [ГГГГ-ММ-ДД] [ID] сообщение"
     echo "               budi +N сообщение [-u] [-tg] [-pc]"
+    echo "               budi [опции] -- ЧЧ:ММ [ГГГГ-ММ-ДД] сообщение"
     echo "Смотри budiinfo для подробностей."
 }
 
@@ -52,6 +53,7 @@ while [ "$#" -gt 0 ]; do
         -tg)  ONLY_TG=1; shift ;;
         -pc)  ONLY_PC=1; shift ;;
         -h|--help) usage; exit 0 ;;
+        --)   shift; POSITIONAL+=("$@"); break ;;   # всё дальше — текст напоминания
         *)    POSITIONAL+=("$1"); shift ;;
     esac
 done
