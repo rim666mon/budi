@@ -7,15 +7,12 @@
 #    budi ЧЧ:ММ [ГГГГ-ММ-ДД] [ID] сообщение
 #    budi ГГГГ-ММ-ДД ЧЧ:ММ [ID] сообщение   (дата и время в любом порядке)
 #    budi +N сообщение           (через N минут)
-#    budi +Nh сообщение          (через N часов)
 #
 #  Если дата не указана — считается сегодня.
 #  Если время уже прошло — задача переносится на завтра.
 #  Задача на прошедшую дату — ошибка.
 #
 #  Опции:
-#    -r N   число ПОВТОРОВ (по умолчанию 0, максимум 20)
-#    -i N   интервал между уведомлениями в секундах (по умолчанию 60)
 #    -u     urgent (уведомление не исчезает само)
 #    -tg    только Telegram (без всплывающего окна на рабочем столе)
 #    -pc    только рабочий стол (без Telegram)
@@ -31,7 +28,7 @@ MAX_MSG_LEN=200
 
 usage() {
     echo "Использование: budi ЧЧ:ММ [ГГГГ-ММ-ДД] [ID] сообщение"
-    echo "               budi +N[h] сообщение [-r повторы] [-i интервал] [-u] [-tg] [-pc]"
+    echo "               budi +N сообщение [-u] [-tg] [-pc]"
     echo "Смотри budiinfo для подробностей."
 }
 
@@ -41,8 +38,6 @@ die() {
 }
 
 # --- Разбор опций ---
-REPEATS=0
-INTERVAL=60
 URGENT=0
 ONLY_TG=0
 ONLY_PC=0
@@ -51,19 +46,7 @@ POSITIONAL=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -r|-i)
-            if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
-                VAL="${2:-<нет значения>}"
-                die "Ошибка: после $1 нужно число, получено: '$VAL'"
-            fi
-            if [ "$1" = "-r" ]; then
-                [ "$((10#$2))" -le 20 ] || die "Ошибка: -r — максимум 20 повторов."
-                REPEATS="$2"
-            else
-                [ "$((10#$2))" -ge 1 ] && [ "$((10#$2))" -le 86400 ] \
-                    || die "Ошибка: -i — интервал в секундах от 1 до 86400."
-                INTERVAL="$2"
-            fi
-            shift 2
+            die "Ошибка: флаг $1 удалён в v1.6.0 — повторы больше не поддерживаются."
             ;;
         -u)   URGENT=1; shift ;;
         -tg)  ONLY_TG=1; shift ;;
@@ -96,9 +79,8 @@ NOW=$(date '+%s')
 DATE_EXPLICIT=0
 DATE_STR=""
 
-if [[ "$FIRST" =~ ^\+([0-9]+)(h?)$ ]]; then
+if [[ "$FIRST" =~ ^\+([0-9]+)$ ]]; then
     MINUTES=$((10#${BASH_REMATCH[1]}))
-    [ -n "${BASH_REMATCH[2]}" ] && MINUTES=$((MINUTES * 60))
     TARGET_TS=$(date -d "+$MINUTES minutes" '+%s' 2>/dev/null) || TARGET_TS=""
     shift
 else
@@ -194,7 +176,6 @@ Q="'"
 ESC_MSG=${FULL_MSG//\'/\'\\\'\'}
 OPTS=""
 [ "$URGENT" -eq 1 ] && OPTS="$OPTS -u"
-[ "$REPEATS" -gt 0 ] && OPTS="$OPTS -r $REPEATS -i $INTERVAL"
 [ "$ONLY_TG" -eq 1 ] && OPTS="$OPTS -tg"
 [ "$ONLY_PC" -eq 1 ] && OPTS="$OPTS -pc"
 CMD="$Q$BUDI_BIN_DIR/budi-fire$Q$OPTS -- $Q$ESC_MSG$Q"
@@ -210,4 +191,4 @@ fi
 JOB_NUM="${BASH_REMATCH[1]}"
 echo "$OUT" | tail -n1
 
-budi_log "Создано: job=$JOB_NUM time=$DATE_STR $TIME_STR msg='$FULL_MSG' repeats=$REPEATS interval=$INTERVAL only_tg=$ONLY_TG only_pc=$ONLY_PC urgent=$URGENT"
+budi_log "Создано: job=$JOB_NUM time=$DATE_STR $TIME_STR msg='$FULL_MSG' only_tg=$ONLY_TG only_pc=$ONLY_PC urgent=$URGENT"
