@@ -1,12 +1,13 @@
 [Unit]
 Description=budiwatch — Telegram → budi
-After=network-online.target
-Wants=network-online.target
+# Сеть в user-менеджере отслеживать нечем (network-online.target есть только
+# в системном), поэтому budiwatch сам ждёт её с нарастающей паузой.
 
 [Service]
 ExecStart=%h/projects/budi_project/bin/budiwatch
 Restart=always
 RestartSec=5
+TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal
 

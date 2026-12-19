@@ -3,27 +3,58 @@
 # ============================================================
 #  install.sh — установка budi на новую машину
 # ============================================================
+#  ./install.sh             симлинки в /usr/local/bin + atd
+#  ./install.sh --service   ещё и systemd-юнит budiwatch (установка/обновление, перезапуск)
+# ============================================================
 
 set -e
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 BIN_DIR="/usr/local/bin"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT="$UNIT_DIR/budiwatch.service"
+SCRIPTS=(budi budi-fire budilist budilist-tg budidel budiinfo budiwatch)
+WITH_SERVICE=0
+
+case "${1:-}" in
+    "") ;;
+    --service) WITH_SERVICE=1 ;;
+    -h|--help) sed -n '3,8p' "$(readlink -f "${BASH_SOURCE[0]}")"; exit 0 ;;
+    *) echo "install.sh: неизвестный аргумент: $1 (нужен --service)" >&2; exit 1 ;;
+esac
 
 echo "Проект: $PROJECT_DIR"
 
 # Проверка зависимостей
-command -v at >/dev/null 2>&1 || { echo "Установите at: sudo dnf install at"; exit 1; }
-command -v notify-send >/dev/null 2>&1 || { echo "Установите libnotify: sudo dnf install libnotify"; exit 1; }
+for DEP in at notify-send curl python3; do
+    command -v "$DEP" > /dev/null 2>&1 || { echo "Установите $DEP: sudo dnf install $DEP"; exit 1; }
+done
 
 # Запуск atd
-sudo systemctl enable --now atd
+if ! systemctl is-active --quiet atd; then
+    sudo systemctl enable --now atd
+fi
 
-# Симлинки
-for f in budi budilist budidel budiinfo; do
+# Права на скрипты — файлы пользователя, sudo не нужен
+for f in "${SCRIPTS[@]}" budi-lib.sh; do
+    chmod +x "$PROJECT_DIR/bin/$f"
+done
+
+# Симлинки (только команды; budi-fire и библиотека вызываются по полному пути)
+for f in "${SCRIPTS[@]}"; do
     sudo ln -sf "$PROJECT_DIR/bin/$f" "$BIN_DIR/$f"
-    sudo chmod +x "$PROJECT_DIR/bin/$f"
     echo "Установлено: $BIN_DIR/$f -> $PROJECT_DIR/bin/$f"
 done
+
+if [ "$WITH_SERVICE" -eq 1 ]; then
+    mkdir -p "$UNIT_DIR"
+    # В примере путь к проекту — %h/projects/budi_project; подставляем реальный
+    sed "s|%h/projects/budi_project|$PROJECT_DIR|g" \
+        "$PROJECT_DIR/conf/budiwatch.service.example" > "$UNIT"
+    systemctl --user daemon-reload
+    systemctl --user restart budiwatch.service
+    echo "Сервис budiwatch перезапущен: systemctl --user status budiwatch"
+fi
 
 echo
 echo "Готово. Проверьте: budiinfo"

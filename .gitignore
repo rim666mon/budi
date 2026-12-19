@@ -1,6 +1,5 @@
 # Секреты
 *.conf
-!.conf/*.example
 
 # Логи
 *.log
@@ -10,4 +9,3 @@
 *.swp
 *~
 NOTES.md
-*~

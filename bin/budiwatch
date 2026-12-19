@@ -9,20 +9,25 @@
 #    19:35 2026-09-23 203 починить телефонию
 #    +2h бэкап -r 2 -i 120 -u
 #
-#  Команды:
+#  Команды (слэш не обязателен):
 #    /start, /help — помощь
 #    /list         — активные напоминания
 #    /info         — полная справка
 #    /log          — последние 10 записей лога
-#    /del N        — удалить задачу N
+#    /del N [...]  — удалить задачи
 #    /ping         — проверка связи
 #
 #  Работает через long polling getUpdates.
 #  Игнорирует сообщения не от вашего TG_CHAT.
 # ============================================================
 
-TG_CONF="$HOME/.budi-telegram.conf"
-LOG="$HOME/.budi.log"
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-lib.sh"
+
+OFFSET_FILE="$HOME/.budi.offset"
+BUDI="$BUDI_BIN_DIR/budi"
+BUDILIST="$BUDI_BIN_DIR/budilist"
+BUDIINFO="$BUDI_BIN_DIR/budiinfo"
+BUDIDEL="$BUDI_BIN_DIR/budidel"
 
 if [ ! -f "$TG_CONF" ]; then
     echo "Не найден $TG_CONF"
@@ -30,12 +35,16 @@ if [ ! -f "$TG_CONF" ]; then
 fi
 
 # shellcheck disable=SC1090
-source "$TG_CONF"
+. "$TG_CONF"
 
 if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
     echo "TG_TOKEN или TG_CHAT не заданы в $TG_CONF"
     exit 1
 fi
+
+for DEP in curl python3 at atq atrm "$BUDI"; do
+    command -v "$DEP" > /dev/null 2>&1 || { echo "Не найдена команда: $DEP"; exit 1; }
+done
 
 API="https://api.telegram.org/bot$TG_TOKEN"
 
@@ -49,85 +58,108 @@ shutdown() {
 }
 trap shutdown SIGTERM SIGINT
 
-curl -s "$API/deleteWebhook?drop_pending_updates=false" > /dev/null
-
-START_OFFSET=$(curl -s "$API/getUpdates?offset=-1" \
-               | grep -oP '"update_id":\K[0-9]+' | tail -n1)
-[ -z "$START_OFFSET" ] && START_OFFSET=0
-OFFSET=$((START_OFFSET + 1))
-
 send() {
-    curl -s --max-time 15 -X POST "$API/sendMessage" \
-        -d chat_id="$TG_CHAT" \
-        --data-urlencode "text=$1" > /dev/null
+    local RESP
+    RESP=$(curl -s --max-time 15 -X POST "$API/sendMessage" \
+              -d chat_id="$TG_CHAT" --data-urlencode "text=$1")
+    if ! grep -q '"ok":true' <<<"$RESP"; then
+        echo "⚠  sendMessage не доставлен: ${RESP:0:200}"
+    fi
 }
 
-echo "budiwatch запущен. Ожидаю сообщения..."
-send "🤖 budiwatch запущен. Пишите задачи в формате budi. /help — помощь."
+# --- Стартовый offset ---
+# Хранится в файле: всё, что прислали пока budiwatch не работал,
+# будет обработано при следующем запуске.
+# Файла ещё нет (первый запуск) — начинаем со следующего за последним обновлением.
+curl -s --max-time 15 "$API/deleteWebhook?drop_pending_updates=false" > /dev/null
+
+if [ -s "$OFFSET_FILE" ] && [[ "$(cat "$OFFSET_FILE")" =~ ^[0-9]+$ ]]; then
+    OFFSET=$(cat "$OFFSET_FILE")
+else
+    START_OFFSET=""
+    for TRY in 1 2 3; do
+        START_OFFSET=$(curl -s --max-time 15 "$API/getUpdates?offset=-1" \
+                       | grep -oP '"update_id":\K[0-9]+' | tail -n1)
+        [[ "$START_OFFSET" =~ ^[0-9]+$ ]] && break
+        sleep 5
+    done
+    OFFSET=$(( ${START_OFFSET:-0} + 1 ))
+fi
+
+echo "budiwatch запущен (offset=$OFFSET). Ожидаю сообщения..."
+# Приветствие — только при запуске вручную, а не при каждом старте сервиса
+if [ -t 1 ]; then
+    send "🤖 budiwatch запущен. Пишите задачи в формате budi. /help — помощь."
+fi
 
 ERRORS=0
+PAUSE=10
 MAX_ERRORS=5
 
 while true; do
     curl -s --max-time 35 "$API/getUpdates?offset=$OFFSET&timeout=25" > "$TMP"
 
-    # Проверка: ответ не пустой
+    PROBLEM=""
     if [ ! -s "$TMP" ]; then
+        PROBLEM="Пустой ответ от Telegram"
+    elif ! grep -q '"ok":true' "$TMP"; then
+        PROBLEM="Telegram вернул ошибку: $(head -c 200 "$TMP")"
+    fi
+
+    if [ -n "$PROBLEM" ]; then
         ERRORS=$((ERRORS + 1))
-        echo "⚠  Пустой ответ от Telegram ($ERRORS/$MAX_ERRORS). Жду 10 сек..."
-        if [ "$ERRORS" -ge "$MAX_ERRORS" ]; then
-            echo "❌ $MAX_ERRORS неудачных циклов подряд. Проверьте интернет и токен."
-            ERRORS=0
-        fi
-        sleep 10
+        echo "⚠  $PROBLEM ($ERRORS подряд). Повтор через $PAUSE сек."
+        [ "$ERRORS" -eq "$MAX_ERRORS" ] && echo "❌ $MAX_ERRORS неудачных циклов подряд. Проверьте интернет и токен."
+        sleep "$PAUSE"
+        PAUSE=$((PAUSE * 2))
+        [ "$PAUSE" -gt 300 ] && PAUSE=300
         continue
     fi
 
-    # Проверка: ответ — валидный JSON с "ok":true
-    if ! grep -q '"ok":true' "$TMP"; then
-        ERRORS=$((ERRORS + 1))
-        echo "⚠  Telegram вернул ошибку ($ERRORS/$MAX_ERRORS):"
-        head -c 200 "$TMP"
-        echo
-        sleep 10
-        continue
+    if [ "$PAUSE" -gt 10 ]; then
+        echo "✅ Связь восстановлена после $ERRORS ошибок."
     fi
-
-    # Сброс счётчика ошибок при успехе
-    [ "$ERRORS" -gt 0 ] && echo "✅ Связь восстановлена после $ERRORS ошибок."
     ERRORS=0
+    PAUSE=10
 
     python3 - "$TMP" > "$TMP.parsed" <<'PYEOF'
 import sys, json
 with open(sys.argv[1]) as f:
     data = json.load(f)
 for upd in data.get("result", []):
-    uid = upd["update_id"]
-    msg = upd.get("message", {})
+    # Только текстовые сообщения; правки, стикеры и прочее пропускаем
+    msg = upd.get("message") or {}
+    text = msg.get("text")
+    if text is None:
+        continue
     chat_id = str(msg.get("chat", {}).get("id", ""))
-    text = msg.get("text", "").replace("\n", " ").replace("\t", " ")
-    print(f"{uid}\t{chat_id}\t{text}")
+    text = " ".join(text.replace("\xa0", " ").split())
+    print(f"{upd['update_id']}\t{chat_id}\t{text}")
 PYEOF
+    [ -s "$TMP.parsed" ] || { rm -f "$TMP.parsed"; continue; }
 
     while IFS=$'\t' read -r UPD_ID CHAT TEXT; do
         [ -z "$UPD_ID" ] && continue
         OFFSET=$((UPD_ID + 1))
+        echo "$OFFSET" > "$OFFSET_FILE"
 
         if [ "$CHAT" != "$TG_CHAT" ]; then
             echo "Игнор: сообщение от чужого chat_id=$CHAT"
             continue
         fi
 
-        [ -z "$TEXT" ] && continue
+        # «budi +30 текст» в чате — привычная лишняя приставка
+        [[ "$TEXT" == [Bb]udi\ * ]] && TEXT="${TEXT#* }"
 
         case "$TEXT" in
-            /start|/help)
+            /start|/help|help|start)
                 send "ℹ budi — команды:
 
 📌 Создать:
   +30 текст            через 30 минут
   +2h текст            через 2 часа
-  19:35 2026-09-23 текст   на конкретное время
+  19:35 текст          на сегодня (завтра, если время прошло)
+  19:35 2026-09-23 текст   на конкретное время и дату
 
 ⚙️ Опции:
   -r N   повторы
@@ -136,56 +168,67 @@ PYEOF
   -tg    только в Telegram
   -pc    только на рабочем столе
 
-🔧 Команды:
-  /list    активные напоминания
-  /info    полная справка
-  /log     последние 10 записей лога
-  /del N   удалить задачу N
-  /ping    проверка связи"
-                continue
+🔧 Команды (слэш не обязателен):
+  list     активные напоминания
+  info     полная справка
+  log      последние 10 записей лога
+  del N    удалить задачу N (можно несколько: del 3 5)
+  ping     проверка связи"
                 ;;
 
-            /list)
-                LIST_OUTPUT=$(budilist 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
-                send "$LIST_OUTPUT"
-                continue
+            /list|list)
+                send "$("$BUDILIST" --no-color 2>&1)"
                 ;;
 
-            /info)
-                INFO_OUTPUT=$(budiinfo 2>&1)
-                send "$INFO_OUTPUT"
-                continue
+            /info|info)
+                send "$("$BUDIINFO" 2>&1)"
                 ;;
 
-            /log)
+            /log|log)
                 LOG_OUTPUT=$(tail -n 10 "$LOG" 2>&1)
                 [ -z "$LOG_OUTPUT" ] && LOG_OUTPUT="(лог пуст)"
                 send "$LOG_OUTPUT"
-                continue
                 ;;
 
-            /del\ *)
-                JOB="${TEXT#/del }"
-                DEL_OUTPUT=$(budidel "$JOB" 2>&1)
-                send "$DEL_OUTPUT"
-                continue
+            /del|del)
+                send "Укажите номер задачи: del N (можно несколько: del 3 5)."
+                send "$("$BUDILIST" --no-color --short 2>&1)"
                 ;;
 
-            /ping)
+            /del\ *|del\ *)
+                REPLY=""
+                for JOB in ${TEXT#* }; do
+                    [[ "$JOB" =~ ^[0-9]+$ ]] || continue
+                    REPLY+="$("$BUDIDEL" "$JOB" 2>&1)"$'\n'
+                done
+                [ -n "$REPLY" ] || REPLY="Не понял номер. Формат: del N"
+                send "$REPLY"
+                ;;
+
+            /ping|ping)
                 send "🏓 pong ($(date '+%H:%M:%S'))"
-                continue
                 ;;
         esac
 
+        # Задача, а не команда
+        case "$TEXT" in
+            /start|/help|help|start|/list|list|/info|info|/log|log|/ping|ping|/del|del|/del\ *|del\ *) continue ;;
+        esac
+
         echo "Получено из TG: '$TEXT'"
-        OUTPUT=$(budi $TEXT 2>&1)
+        # timeout — страховка: зависший budi не должен остановить обработку
+        read -r -a ARGS <<<"$TEXT"
+        set -f
+        OUTPUT=$(timeout 30 "$BUDI" "${ARGS[@]}" 2>&1)
         RC=$?
+        set +f
 
         if [ "$RC" -eq 0 ]; then
             send "✅ $OUTPUT"
             echo "TG→budi: '$TEXT' → $OUTPUT"
             echo "$(date '+%Y-%m-%d %H:%M:%S') | TG→budi: $TEXT | $OUTPUT" >> "$LOG"
         else
+            [ "$RC" -eq 124 ] && OUTPUT="budi не ответил за 30 сек"
             send "❌ Ошибка: $OUTPUT"
             echo "TG→budi FAIL: '$TEXT' → $OUTPUT"
             echo "$(date '+%Y-%m-%d %H:%M:%S') | TG→budi FAIL: $TEXT | $OUTPUT" >> "$LOG"

@@ -5,135 +5,155 @@
 # ============================================================
 #  Использование:
 #    budi ЧЧ:ММ [ГГГГ-ММ-ДД] [ID] сообщение
+#    budi ГГГГ-ММ-ДД ЧЧ:ММ [ID] сообщение   (дата и время в любом порядке)
 #    budi +N сообщение           (через N минут)
 #    budi +Nh сообщение          (через N часов)
 #
 #  Если дата не указана — считается сегодня.
 #  Если время уже прошло — задача переносится на завтра.
+#  Задача на прошедшую дату — ошибка.
 #
 #  Опции:
-#    -r N   число ПОВТОРОВ (по умолчанию 0 = без повторов)
+#    -r N   число ПОВТОРОВ (по умолчанию 0, максимум 20)
 #    -i N   интервал между уведомлениями в секундах (по умолчанию 60)
 #    -u     urgent (уведомление не исчезает само)
 #    -tg    только Telegram (без всплывающего окна на рабочем столе)
 #    -pc    только рабочий стол (без Telegram)
 # ============================================================
 
-LOG="$HOME/.budi.log"
-TG_CONF="$HOME/.budi-telegram.conf"
+set -o pipefail
 
-log() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') | $*" >> "$LOG"
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-lib.sh"
+
+DATE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+TIME_RE='^[0-9]{1,2}:[0-9]{2}$'
+MAX_MSG_LEN=200
+
+usage() {
+    echo "Использование: budi ЧЧ:ММ [ГГГГ-ММ-ДД] [ID] сообщение"
+    echo "               budi +N[h] сообщение [-r повторы] [-i интервал] [-u] [-tg] [-pc]"
+    echo "Смотри budiinfo для подробностей."
 }
 
-# --- Проверка atd ---
-check_atd() {
-    if ! systemctl is-active --quiet atd; then
-        echo "⚠  Демон atd не запущен. Задача создастся, но не выполнится."
-        echo "   Запустите: sudo systemctl start atd"
-    fi
+die() {
+    echo "$*"
+    exit 1
 }
 
 # --- Разбор опций ---
 REPEATS=0
 INTERVAL=60
-URGENCY="normal"
+URGENT=0
 ONLY_TG=0
 ONLY_PC=0
 
 POSITIONAL=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        -r)  REPEATS="$2"; shift 2 ;;
-        -i)  INTERVAL="$2"; shift 2 ;;
-        -u)  URGENCY="critical"; shift ;;
-        -tg) ONLY_TG=1; shift ;;
-        -pc) ONLY_PC=1; shift ;;
-        *)   POSITIONAL+=("$1"); shift ;;
+        -r|-i)
+            if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+                VAL="${2:-<нет значения>}"
+                die "Ошибка: после $1 нужно число, получено: '$VAL'"
+            fi
+            if [ "$1" = "-r" ]; then
+                [ "$((10#$2))" -le 20 ] || die "Ошибка: -r — максимум 20 повторов."
+                REPEATS="$2"
+            else
+                [ "$((10#$2))" -ge 1 ] && [ "$((10#$2))" -le 86400 ] \
+                    || die "Ошибка: -i — интервал в секундах от 1 до 86400."
+                INTERVAL="$2"
+            fi
+            shift 2
+            ;;
+        -u)   URGENT=1; shift ;;
+        -tg)  ONLY_TG=1; shift ;;
+        -pc)  ONLY_PC=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)    POSITIONAL+=("$1"); shift ;;
     esac
 done
 set -- "${POSITIONAL[@]}"
 
-if [ "$#" -lt 2 ]; then
-    echo "Использование: budi ЧЧ:ММ [ГГГГ-ММ-ДД] [ID] сообщение"
-    echo "               budi +N[h] сообщение [-r повторы] [-i интервал] [-u] [-tg] [-pc]"
-    echo "Смотри budiinfo для подробностей."
-    exit 1
-fi
-
-check_atd
-
 if [ "$ONLY_TG" -eq 1 ] && [ "$ONLY_PC" -eq 1 ]; then
-    echo "Ошибка: нельзя одновременно указать -tg и -pc."
+    die "Ошибка: нельзя одновременно указать -tg и -pc."
+fi
+if [ "$ONLY_TG" -eq 1 ] && [ ! -f "$TG_CONF" ]; then
+    die "Ошибка: флаг -tg указан, но $TG_CONF не найден. Напоминание некуда отправлять."
+fi
+if [ "$#" -lt 1 ]; then
+    usage >&2
     exit 1
 fi
 
-if [ "$ONLY_TG" -eq 1 ] && [ ! -f "$TG_CONF" ]; then
-    echo "⚠  Флаг -tg указан, но ~/.budi-telegram.conf не найден."
-    echo "   Уведомление никуда не придёт."
-fi
-
-if [ "$ONLY_TG" -eq 1 ] && [ "$URGENCY" = "critical" ]; then
-    echo "ℹ  Флаг -u игнорируется в режиме -tg (Telegram не поддерживает urgency)."
+if ! systemctl is-active --quiet atd; then
+    echo "⚠  Демон atd не запущен. Задача создастся, но не выполнится."
+    echo "   Запустите: sudo systemctl start atd"
 fi
 
 # --- Режим: абсолютное или относительное время ---
 FIRST="$1"
+NOW=$(date '+%s')
+DATE_EXPLICIT=0
+DATE_STR=""
 
 if [[ "$FIRST" =~ ^\+([0-9]+)(h?)$ ]]; then
-    NUM="${BASH_REMATCH[1]}"
-    UNIT="${BASH_REMATCH[2]}"
-    if [ "$UNIT" = "h" ]; then
-        MINUTES=$((NUM * 60))
-    else
-        MINUTES=$NUM
-    fi
-    TARGET_TS=$(date -d "+$MINUTES minutes" '+%s')
-    TIME_STR=$(date -d "@$TARGET_TS" '+%H:%M')
-    DATE_STR=$(date -d "@$TARGET_TS" '+%Y-%m-%d')
+    MINUTES=$((10#${BASH_REMATCH[1]}))
+    [ -n "${BASH_REMATCH[2]}" ] && MINUTES=$((MINUTES * 60))
+    TARGET_TS=$(date -d "+$MINUTES minutes" '+%s' 2>/dev/null) || TARGET_TS=""
     shift
 else
-    # Первый аргумент — время ЧЧ:ММ
     TIME_STR="$1"
-    shift
 
-    # Проверяем, что это похоже на время
-    if ! [[ "$TIME_STR" =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then
+    # Дата и время в любом порядке
+    if [[ "$1" =~ $DATE_RE ]] && [[ "${2:-}" =~ $TIME_RE ]]; then
+        TIME_STR="$2"; DATE_STR="$1"
+        shift 2
+    else
+        shift
+        if [ "$#" -gt 0 ] && [[ "$1" =~ $DATE_RE ]]; then
+            DATE_STR="$1"
+            shift
+        fi
+    fi
+
+    if ! [[ "$TIME_STR" =~ $TIME_RE ]]; then
         echo "Ошибка: не удалось разобрать время: $TIME_STR"
         echo "Ожидается формат ЧЧ:ММ, например 16:00"
         exit 1
     fi
 
-    # Проверяем, есть ли следующий аргумент-дата
-    if [ "$#" -gt 0 ] && [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-        DATE_STR="$1"
-        shift
+    if [ -n "$DATE_STR" ]; then
+        DATE_EXPLICIT=1
     else
         # Дата не указана — сегодня. Если время прошло — завтра.
         DATE_STR=$(date '+%Y-%m-%d')
-        CANDIDATE_TS=$(date -d "$DATE_STR $TIME_STR" '+%s' 2>/dev/null)
-        if [ -z "$CANDIDATE_TS" ]; then
-            echo "Ошибка: не удалось разобрать время: $TIME_STR"
-            exit 1
-        fi
-        if [ "$CANDIDATE_TS" -le "$(date '+%s')" ]; then
-            DATE_STR=$(date -d "+1 day" '+%Y-%m-%d')
-            echo "ℹ  Время уже прошло — напоминание перенесено на завтра ($DATE_STR)."
-        fi
     fi
-
-    TARGET_TS=$(date -d "$DATE_STR $TIME_STR" '+%s' 2>/dev/null)
-    if [ -z "$TARGET_TS" ]; then
+    TARGET_TS=$(date -d "$DATE_STR $TIME_STR" '+%s' 2>/dev/null) || TARGET_TS=""
+    if ! [[ "$TARGET_TS" =~ ^[0-9]+$ ]]; then
         echo "Ошибка: не удалось разобрать дату/время: $DATE_STR $TIME_STR"
+        exit 1
+    fi
+    if [ "$DATE_EXPLICIT" -eq 0 ] && [ "$TARGET_TS" -le "$NOW" ]; then
+        DATE_STR=$(date -d '+1 day' '+%Y-%m-%d')
+        TARGET_TS=$(date -d "$DATE_STR $TIME_STR" '+%s')
+        echo "ℹ  Время уже прошло — напоминание перенесено на завтра ($DATE_STR)."
+    fi
+    # Задание на прошедшее время at не примет — говорим об этом сами, а не «✅».
+    if [ "$TARGET_TS" -lt "$((NOW - 59))" ]; then
+        echo "Ошибка: $DATE_STR $TIME_STR уже прошло."
         exit 1
     fi
 fi
 
+if [ -z "$DATE_STR" ]; then
+    TIME_STR=$(date -d "@$TARGET_TS" '+%H:%M')
+    DATE_STR=$(date -d "@$TARGET_TS" '+%Y-%m-%d')
+fi
+
 # --- Сообщение ---
 WORDS=("$@")
-if [ "${#WORDS[@]}" -gt 10 ]; then
-    echo "Ошибка: слишком много слов (${#WORDS[@]}). Максимум — 10."
-    exit 1
+if [ "${#WORDS[@]}" -eq 0 ]; then
+    die "Ошибка: нет текста напоминания."
 fi
 
 if [[ "${WORDS[0]}" =~ ^[0-9]+$ ]] && [ "${#WORDS[@]}" -ge 2 ]; then
@@ -144,17 +164,21 @@ else
     FULL_MSG="${WORDS[*]}"
 fi
 
-# --- Проверка дубликатов по времени ---
-TARGET_FMT=$(date -d "@$TARGET_TS" '+%a %b %d %H:%M:00 %Y')
+if [ "${#FULL_MSG}" -gt "$MAX_MSG_LEN" ]; then
+    die "Ошибка: текст слишком длинный (${#FULL_MSG} символов). Максимум — $MAX_MSG_LEN."
+fi
+
+# --- Проверка дубликатов по времени (сравниваем время в секундах, а не строки) ---
+TARGET_MIN=$((TARGET_TS / 60))
 DUP=""
-for J in $(atq | awk '{print $1}'); do
-    J_TIME=$(atq | grep "^$J " | awk '{print $2" "$3" "$4" "$5" "$6}')
-    if [ "$J_TIME" = "$TARGET_FMT" ]; then
-        J_MSG=$(at -c "$J" 2>/dev/null | grep -oP 'notify-send\s+.*?\x27Будильник[^\x27]*\x27\s+\x27\K[^\x27]*' | head -n1)
-        [ -z "$J_MSG" ] && J_MSG="(без описания)"
-        DUP="$DUP  • задача $J: $J_MSG"$'\n'
+while read -r J REST; do
+    read -r -a F <<<"$REST"
+    # atq: «N<TAB>Вт янв 2 12:00:00 2030 a user» — последние два поля очередь и пользователь
+    J_TS=$(date -d "${F[*]:0:${#F[@]}-2}" '+%s' 2>/dev/null) || continue
+    if [ "$((J_TS / 60))" -eq "$TARGET_MIN" ]; then
+        DUP="$DUP  • задача $J: $(budi_job_msg "$J")"$'\n'
     fi
-done
+done < <(atq)
 
 if [ -n "$DUP" ]; then
     echo "⚠  На это время уже есть напоминания:"
@@ -163,35 +187,27 @@ if [ -n "$DUP" ]; then
 fi
 
 # --- Формируем команду ---
-URG_FLAG=""
-[ "$URGENCY" = "critical" ] && URG_FLAG="-u critical"
-
-if [ "$ONLY_TG" -eq 0 ]; then
-    CMD="notify-send $URG_FLAG 'Будильник' '$FULL_MSG'"
-    i=1
-    while [ "$i" -le "$REPEATS" ]; do
-        CMD="$CMD; sleep $INTERVAL; notify-send $URG_FLAG 'Будильник (повтор $i/$REPEATS)' '$FULL_MSG'"
-        i=$((i + 1))
-    done
-else
-    CMD="true"
-    i=1
-    while [ "$i" -le "$REPEATS" ]; do
-        CMD="$CMD; sleep $INTERVAL; true"
-        i=$((i + 1))
-    done
-fi
-
-# Telegram (если не -pc)
-if [ "$ONLY_PC" -eq 0 ] && [ -f "$TG_CONF" ]; then
-    # shellcheck disable=SC1090
-    source "$TG_CONF"
-    if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
-        CMD="$CMD; curl -s -X POST https://api.telegram.org/bot$TG_TOKEN/sendMessage -d chat_id=$TG_CHAT -d text='🔔 $FULL_MSG' > /dev/null"
-    fi
-fi
+# Текст уходит в budi-fire одним аргументом; единственный небезопасный
+# символ для одинарных кавычек — апостроф, он заменяется на '\''
+Q="'"
+# (присваивание без кавычек: классическая запись замены ' на '\'')
+ESC_MSG=${FULL_MSG//\'/\'\\\'\'}
+OPTS=""
+[ "$URGENT" -eq 1 ] && OPTS="$OPTS -u"
+[ "$REPEATS" -gt 0 ] && OPTS="$OPTS -r $REPEATS -i $INTERVAL"
+[ "$ONLY_TG" -eq 1 ] && OPTS="$OPTS -tg"
+[ "$ONLY_PC" -eq 1 ] && OPTS="$OPTS -pc"
+CMD="$Q$BUDI_BIN_DIR/budi-fire$Q$OPTS -- $Q$ESC_MSG$Q"
 
 # --- Планируем ---
-echo "$CMD" | at "$TIME_STR $DATE_STR" 2>&1 | tail -n1
-JOB_NUM=$(atq | tail -n1 | awk '{print $1}')
-log "Создано: job=$JOB_NUM time=$DATE_STR $TIME_STR msg='$FULL_MSG' repeats=$REPEATS interval=$INTERVAL only_tg=$ONLY_TG only_pc=$ONLY_PC"
+OUT=$(printf '%s\n' "$CMD" | at "$TIME_STR $DATE_STR" 2>&1)
+RC=$?
+if [ "$RC" -ne 0 ] || ! [[ "$OUT" =~ job\ ([0-9]+)\ at ]]; then
+    echo "Ошибка: не удалось создать задачу."
+    echo "$OUT"
+    exit 1
+fi
+JOB_NUM="${BASH_REMATCH[1]}"
+echo "$OUT" | tail -n1
+
+budi_log "Создано: job=$JOB_NUM time=$DATE_STR $TIME_STR msg='$FULL_MSG' repeats=$REPEATS interval=$INTERVAL only_tg=$ONLY_TG only_pc=$ONLY_PC urgent=$URGENT"

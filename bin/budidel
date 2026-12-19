@@ -4,21 +4,26 @@
 #  budidel — удаление напоминания budi по номеру
 # ============================================================
 #  Использование:
-#    budidel НОМЕР
-#  Номер берётся из первой колонки budilist.
+#    budidel НОМЕР [НОМЕР ...]
+#  Номер берётся из budilist.
 # ============================================================
 
-LOG="$HOME/.budi.log"
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/budi-lib.sh"
 
 if [ -z "$1" ]; then
-    echo "Использование: budidel НОМЕР_ЗАДАЧИ"
+    echo "Использование: budidel НОМЕР_ЗАДАЧИ [НОМЕР ...]"
     echo "Номера смотри в budilist"
     exit 1
 fi
 
-if atrm "$1" 2>/dev/null; then
-    echo "Задача $1 удалена"
-    echo "$(date '+%Y-%m-%d %H:%M:%S') | Удалено: job=$1" >> "$LOG"
-else
-    echo "Не удалось удалить задачу $1 (нет такой или уже выполнена)"
-fi
+RC=0
+for JOB in "$@"; do
+    if atrm "$JOB" 2>/dev/null; then
+        echo "Задача $JOB удалена"
+        budi_log "Удалено: job=$JOB"
+    else
+        echo "Не удалось удалить задачу $JOB (нет такой или уже выполнена)"
+        RC=1
+    fi
+done
+exit $RC
